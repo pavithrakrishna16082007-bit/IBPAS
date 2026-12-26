@@ -1,0 +1,970 @@
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+#include <SoftwareSerial.h>
+#include <math.h>
+#include <stdint.h>
+
+// =====================================================
+// HARDWARE
+// =====================================================
+
+Adafruit_PWMServoDriver pwm(0x40);
+
+// Main D10 = RX, main D11 = TX
+SoftwareSerial monitorLink(10, 11);
+
+#define FSR_PIN A0
+
+const uint8_t SERVO_CHANNELS[5] = {0, 1, 2, 3, 4};
+
+// MPU6050 / MPU6500-compatible register map
+const uint8_t IMU_ADDR = 0x68;
+const uint8_t REG_SMPLRT_DIV = 0x19;
+const uint8_t REG_CONFIG = 0x1A;
+const uint8_t REG_GYRO_CONFIG = 0x1B;
+const uint8_t REG_ACCEL_CONFIG = 0x1C;
+const uint8_t REG_ACCEL_XOUT_H = 0x3B;
+const uint8_t REG_PWR_MGMT_1 = 0x6B;
+const uint8_t REG_WHO_AM_I = 0x75;
+
+// =====================================================
+// EXISTING SERVO / FSR PARAMETERS
+// =====================================================
+
+const int SERVO_MIN[5] = {110, 110, 110, 110, 110};
+const int SERVO_MAX[5] = {500, 500, 500, 500, 500};
+
+const int FSR_THRESHOLD = 150;
+const int FSR_ADC_MAX = 1023;
+const float MAX_SAFE_FORCE_N = 4.0;
+const float SAFETY_RELEASE_FACTOR = 0.25;
+const float FSR_FORCE_SCALE = 0.9;
+
+const unsigned long SERVO_UPDATE_MS = 10;
+const unsigned long TELEMETRY_MS = 100;
+const unsigned long IMU_TELEMETRY_MS = 100;
+
+const float SMOOTHING = 0.20;
+const float MAX_PWM_STEP = 8.0;
+const float RAD_TO_DEG_VALUE = 57.2957795;
+
+float targetAngle[5] = {0, 0, 0, 0, 0};
+float currentPWM[5] = {110, 110, 110, 110, 110};
+float outputPWM[5] = {110, 110, 110, 110, 110};
+
+bool forceSafetyActive = false;
+bool imuAvailable = false;
+
+uint8_t imuIdentity = 0;
+
+float imuAx = 0, imuAy = 0, imuAz = 0;
+float imuGx = 0, imuGy = 0, imuGz = 0;
+float imuPitch = 0, imuRoll = 0;
+
+unsigned long lastServoUpdate = 0;
+unsigned long lastTelemetry = 0;
+unsigned long lastIMUTelemetry = 0;
+
+String serialBuffer = "";
+
+// =====================================================
+// EMG CONFIGURATION (NEW)
+// All numeric thresholds below are PROVISIONAL starting
+// points. They have NOT been validated on your hardware.
+// Tune them from observed EMG_DEBUG output.
+// =====================================================
+
+// Set to 1 for local diagnostics on USB serial
+// (prefix "EMGDBG,"). Set to 0 for normal operation:
+// EMG then runs silently and emits NOTHING.
+// While 1, close the Python dashboard.
+#define EMG_DEBUG 0
+
+// !!! Set to the VERIFIED output pin of your shield.
+// Must NOT be A0 while the FSR is on A0. !!!
+const uint8_t EMG_PIN = A1;
+
+// Hand command angles (verify direction on your hand).
+const float EMG_OPEN_ANGLE = 0.0;
+const float EMG_CLOSE_ANGLE = 180.0;
+
+// Sampling: 500 Hz target, no catch-up.
+const unsigned long EMG_SAMPLE_US = 2000UL;
+
+// Envelope smoothing (rectified signal, ~100 ms).
+const float EMG_ENV_ALPHA = 0.02;
+
+// Slow DC-baseline tracking (only while relaxed).
+const float EMG_BASELINE_ALPHA = 0.002;
+
+// Thresholds derived from calibrated resting level r:
+//   onThreshold  = r * EMG_ON_MULT  + EMG_ON_MARGIN
+//   offThreshold = r * EMG_OFF_MULT + EMG_OFF_MARGIN
+// (offThreshold < onThreshold always -> hysteresis)
+const float EMG_ON_MULT = 3.0;      // provisional
+const float EMG_ON_MARGIN = 12.0;   // ADC counts, provisional
+const float EMG_OFF_MULT = 1.8;     // provisional
+const float EMG_OFF_MARGIN = 6.0;   // ADC counts, provisional
+
+// Confirmation and anti-oscillation timing.
+const unsigned long EMG_CONFIRM_ON_MS = 120;
+const unsigned long EMG_CONFIRM_OFF_MS = 400;
+const unsigned long EMG_MIN_CMD_INTERVAL_MS = 1000;
+
+// Calibration timing (non-blocking, ~3.5 s total).
+const unsigned long EMG_CAL_SETTLE_MS = 500;
+const unsigned long EMG_CAL_DC_MS = 1500;
+const unsigned long EMG_CAL_NOISE_MS = 1500;
+const int EMG_CAL_MIN_SAMPLES = 100;
+const int EMG_CAL_MAX_SPAN = 300;      // provisional
+const float EMG_CAL_MAX_ABS = 200.0;   // provisional
+
+// Validity checks (ADC rails).
+const int EMG_RAIL_LOW = 2;
+const int EMG_RAIL_HIGH = 1021;
+const uint16_t EMG_RAIL_FAULT_SAMPLES = 250;
+const uint16_t EMG_RECOVER_SAMPLES = 1000;
+
+enum EMGState : uint8_t {
+  EMG_CALIBRATING,
+  EMG_RUNNING,
+  EMG_FAULT
+};
+
+enum EMGCalPhase : uint8_t {
+  CAL_SETTLE,
+  CAL_DC,
+  CAL_NOISE
+};
+
+EMGState emgState = EMG_CALIBRATING;
+EMGCalPhase emgCalPhase = CAL_SETTLE;
+
+unsigned long emgLastSampleUs = 0;
+unsigned long emgPhaseStartMs = 0;
+unsigned long emgLastCmdMs = 0;
+unsigned long emgPendingStartMs = 0;
+unsigned long emgLastDebugMs = 0;
+
+unsigned long emgCalSum = 0;
+int emgCalCount = 0;
+int emgCalMin = 1023;
+int emgCalMax = 0;
+float emgCalAbsSum = 0;
+float emgCalAbsMax = 0;
+
+float emgDC = 512.0;
+float emgEnv = 0.0;
+float emgOnThreshold = 0.0;
+float emgOffThreshold = 0.0;
+
+bool emgContracted = false;
+bool emgPending = false;
+bool emgCmdIssuedOnce = false;
+bool emgOpenHold = false;  // last confirmed command was OPEN
+
+uint16_t emgRailCount = 0;
+uint16_t emgGoodCount = 0;
+int emgLastRaw = 0;
+
+// =====================================================
+// I2C REGISTER ACCESS
+// =====================================================
+
+bool writeRegister(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(IMU_ADDR);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool readRegisters(uint8_t reg, uint8_t *buffer,
+                   uint8_t length) {
+  Wire.beginTransmission(IMU_ADDR);
+  Wire.write(reg);
+
+  if (Wire.endTransmission(false) != 0) {
+    return false;
+  }
+
+  uint8_t received =
+      Wire.requestFrom(IMU_ADDR, length);
+
+  if (received != length) {
+    while (Wire.available()) Wire.read();
+    return false;
+  }
+
+  for (uint8_t i = 0; i < length; i++) {
+    buffer[i] = Wire.read();
+  }
+
+  return true;
+}
+
+bool readRegister(uint8_t reg, uint8_t &value) {
+  return readRegisters(reg, &value, 1);
+}
+
+int16_t combineBytes(uint8_t highByte,
+                     uint8_t lowByte) {
+  return (int16_t)(
+      ((uint16_t)highByte << 8) | lowByte
+  );
+}
+
+// =====================================================
+// IMU INITIALIZATION
+// Supports MPU6050 (WHO_AM_I 0x68)
+// and MPU6500-compatible (WHO_AM_I 0x70).
+// =====================================================
+
+bool initializeIMU() {
+  uint8_t id = 0;
+
+  if (!readRegister(REG_WHO_AM_I, id)) {
+    Serial.println(F("IMU,ERROR,ID_READ"));
+    monitorLink.println(F("IMU,ERROR,ID_READ"));
+    return false;
+  }
+
+  imuIdentity = id;
+
+  Serial.print(F("IMU,WHO_AM_I,0x"));
+  Serial.println(id, HEX);
+
+  monitorLink.print(F("IMU,WHO_AM_I,0x"));
+  monitorLink.println(id, HEX);
+
+  if (id != 0x68 && id != 0x70) {
+    Serial.println(F("IMU,ERROR,UNSUPPORTED_ID"));
+    monitorLink.println(F("IMU,ERROR,UNSUPPORTED_ID"));
+    return false;
+  }
+
+  // Wake sensor and select a clock source.
+  if (!writeRegister(REG_PWR_MGMT_1, 0x01)) {
+    return false;
+  }
+
+  delay(100);
+
+  // DLPF enabled; divider and ranges below.
+  if (!writeRegister(REG_CONFIG, 0x03)) {
+    return false;
+  }
+
+  // 1 kHz internal sample rate / (1 + 4) = 200 Hz.
+  if (!writeRegister(REG_SMPLRT_DIV, 4)) {
+    return false;
+  }
+
+  // Gyroscope: +/- 500 degrees/second.
+  if (!writeRegister(REG_GYRO_CONFIG, 0x08)) {
+    return false;
+  }
+
+  // Accelerometer: +/- 8 g.
+  if (!writeRegister(REG_ACCEL_CONFIG, 0x10)) {
+    return false;
+  }
+
+  // Confirm that the range configuration was accepted.
+  uint8_t gyroConfig = 0;
+  uint8_t accelConfig = 0;
+  uint8_t powerConfig = 0;
+
+  if (!readRegister(REG_GYRO_CONFIG, gyroConfig) ||
+      !readRegister(REG_ACCEL_CONFIG, accelConfig) ||
+      !readRegister(REG_PWR_MGMT_1, powerConfig)) {
+    Serial.println(F("IMU,ERROR,CONFIG_READ"));
+    monitorLink.println(F("IMU,ERROR,CONFIG_READ"));
+    return false;
+  }
+
+  if ((gyroConfig & 0x18) != 0x08 ||
+      (accelConfig & 0x18) != 0x10 ||
+      (powerConfig & 0x40) != 0) {
+    Serial.println(F("IMU,ERROR,CONFIG_VERIFY"));
+    monitorLink.println(F("IMU,ERROR,CONFIG_VERIFY"));
+    return false;
+  }
+
+  delay(100);
+
+  // Verify that the complete motion-data block is readable.
+  uint8_t sample[14];
+
+  if (!readRegisters(REG_ACCEL_XOUT_H, sample, 14)) {
+    Serial.println(F("IMU,ERROR,DATA_READ"));
+    monitorLink.println(F("IMU,ERROR,DATA_READ"));
+    return false;
+  }
+
+  Serial.println(F("IMU,READY"));
+  monitorLink.println(F("IMU,READY"));
+
+  if (id == 0x70) {
+    Serial.println(F("IMU,NOTICE,MPU6500_COMPATIBLE_ID"));
+    monitorLink.println(
+        F("IMU,NOTICE,MPU6500_COMPATIBLE_ID")
+    );
+  }
+
+  return true;
+}
+
+// =====================================================
+// SERVO ANGLE TO PWM
+// =====================================================
+
+int angleToPWM(float angle, int index) {
+  angle = constrain(angle, 0.0, 180.0);
+
+  return (int)(
+      SERVO_MIN[index] +
+      (angle / 180.0) *
+      (SERVO_MAX[index] - SERVO_MIN[index])
+  );
+}
+
+// =====================================================
+// FSR
+// Existing estimate preserved.
+// =====================================================
+
+float estimateForceN(int rawFSR) {
+  float voltage = rawFSR * (5.0 / 1023.0);
+
+  return constrain(
+      voltage * FSR_FORCE_SCALE, 0.0, 5.0
+  );
+}
+
+// =====================================================
+// IMU DATA READ
+// Reads all 14 bytes in one transaction.
+// =====================================================
+
+bool readIMU() {
+  if (!imuAvailable) return false;
+
+  uint8_t data[14];
+
+  if (!readRegisters(REG_ACCEL_XOUT_H, data, 14)) {
+    return false;
+  }
+
+  int16_t rawAx = combineBytes(data[0], data[1]);
+  int16_t rawAy = combineBytes(data[2], data[3]);
+  int16_t rawAz = combineBytes(data[4], data[5]);
+
+  // Temperature bytes data[6], data[7].
+  int16_t rawGx = combineBytes(data[8], data[9]);
+  int16_t rawGy = combineBytes(data[10], data[11]);
+  int16_t rawGz = combineBytes(data[12], data[13]);
+
+  // +/-8 g: 4096 LSB/g.
+  const float ACCEL_SCALE = 4096.0;
+
+  // +/-500 deg/s: 65.5 LSB/(deg/s).
+  const float GYRO_SCALE = 65.5;
+
+  imuAx = (rawAx / ACCEL_SCALE) * 9.80665;
+  imuAy = (rawAy / ACCEL_SCALE) * 9.80665;
+  imuAz = (rawAz / ACCEL_SCALE) * 9.80665;
+
+  imuGx = rawGx / GYRO_SCALE;
+  imuGy = rawGy / GYRO_SCALE;
+  imuGz = rawGz / GYRO_SCALE;
+
+  // Accelerometer-derived tilt estimates only.
+  imuPitch = atan2(
+      -imuAx,
+      sqrt(imuAy * imuAy + imuAz * imuAz)
+  ) * RAD_TO_DEG_VALUE;
+
+  imuRoll = atan2(
+      imuAy, imuAz
+  ) * RAD_TO_DEG_VALUE;
+
+  return true;
+}
+
+// =====================================================
+// SERVO / FSR TELEMETRY
+// Existing USB and secondary protocols preserved.
+// =====================================================
+
+void sendServoTelemetry() {
+  int rawFSR = analogRead(FSR_PIN);
+  float forceN = estimateForceN(rawFSR);
+
+  Serial.print(F("FSR:"));
+  Serial.println(forceN, 2);
+
+  Serial.print(F("SERVO"));
+
+  for (int i = 0; i < 5; i++) {
+    Serial.print(',');
+    Serial.print((int)outputPWM[i]);
+  }
+
+  Serial.println();
+
+  monitorLink.print(F("ACT,"));
+  monitorLink.print(millis());
+  monitorLink.print(F(",FSR_RAW,"));
+  monitorLink.print(rawFSR);
+  monitorLink.print(F(",FORCE_EST,"));
+  monitorLink.print(forceN, 2);
+  monitorLink.print(F(",SAFETY,"));
+  monitorLink.print(forceSafetyActive ? 1 : 0);
+  monitorLink.print(F(",PWM"));
+
+  for (int i = 0; i < 5; i++) {
+    monitorLink.print(',');
+    monitorLink.print((int)outputPWM[i]);
+  }
+
+  monitorLink.println();
+}
+
+// =====================================================
+// IMU TELEMETRY
+// Format preserved:
+// IMU,timestamp,ax,ay,az,gx,gy,gz,pitch,roll
+// =====================================================
+
+void sendIMUTelemetry() {
+  if (!imuAvailable) return;
+
+  if (!readIMU()) {
+    // Report one error per failed read, not a flood.
+    Serial.println(F("IMU,READ_ERROR"));
+    monitorLink.println(F("IMU,READ_ERROR"));
+    return;
+  }
+
+  unsigned long timestamp = millis();
+
+  Serial.print(F("IMU,"));
+  Serial.print(timestamp);
+  Serial.print(',');
+  Serial.print(imuAx, 3);
+  Serial.print(',');
+  Serial.print(imuAy, 3);
+  Serial.print(',');
+  Serial.print(imuAz, 3);
+  Serial.print(',');
+  Serial.print(imuGx, 2);
+  Serial.print(',');
+  Serial.print(imuGy, 2);
+  Serial.print(',');
+  Serial.print(imuGz, 2);
+  Serial.print(',');
+  Serial.print(imuPitch, 2);
+  Serial.print(',');
+  Serial.println(imuRoll, 2);
+
+  monitorLink.print(F("IMU,"));
+  monitorLink.print(timestamp);
+  monitorLink.print(',');
+  monitorLink.print(imuAx, 3);
+  monitorLink.print(',');
+  monitorLink.print(imuAy, 3);
+  monitorLink.print(',');
+  monitorLink.print(imuAz, 3);
+  monitorLink.print(',');
+  monitorLink.print(imuGx, 2);
+  monitorLink.print(',');
+  monitorLink.print(imuGy, 2);
+  monitorLink.print(',');
+  monitorLink.print(imuGz, 2);
+  monitorLink.print(',');
+  monitorLink.print(imuPitch, 2);
+  monitorLink.print(',');
+  monitorLink.println(imuRoll, 2);
+}
+
+// =====================================================
+// USB COMMANDS
+// Existing commands preserved.
+// =====================================================
+
+void processCommand(String command) {
+  command.trim();
+
+  if (command == "HELLO") {
+    Serial.println(F("READY"));
+    return;
+  }
+
+  if (command == "MODE,CAM") {
+    Serial.println(F("MODE,CAM"));
+    return;
+  }
+
+  if (command == "MODE,IMU") {
+    Serial.println(F("MODE,IMU"));
+    return;
+  }
+
+  if (command.startsWith("ANGLES,")) {
+    command.remove(0, 7);
+
+    float newAngles[5];
+
+    for (int i = 0; i < 5; i++) {
+      int commaIndex = command.indexOf(',');
+      String value;
+
+      if (i < 4) {
+        if (commaIndex < 0) return;
+
+        value = command.substring(0, commaIndex);
+        command.remove(0, commaIndex + 1);
+      } else {
+        value = command;
+      }
+
+      newAngles[i] = constrain(
+          value.toFloat(), 0.0, 180.0
+      );
+    }
+
+    for (int i = 0; i < 5; i++) {
+      targetAngle[i] = newAngles[i];
+    }
+  }
+}
+
+void receiveUSBCommands() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+
+    if (c == '\n' || c == '\r') {
+      if (serialBuffer.length() > 0) {
+        processCommand(serialBuffer);
+        serialBuffer = "";
+      }
+    } else if (serialBuffer.length() < 100) {
+      serialBuffer += c;
+    } else {
+      serialBuffer = "";
+    }
+  }
+}
+
+// =====================================================
+// EMG MODULE (NEW)
+// Local only. Never transmitted to Python or the
+// secondary Uno. Writes ONLY targetAngle[]; the
+// original servo loop performs all PCA9685 output.
+// =====================================================
+
+// True while the last confirmed EMG command is OPEN.
+// Used by updateServos() to skip FSR assist so OPEN
+// can actually open. Force safety is unaffected.
+bool emgSuppressesAssist() {
+  return emgOpenHold;
+}
+
+// The ONLY place EMG changes servo targets.
+void applyEMGCommand(bool close) {
+  float angle = close ? EMG_CLOSE_ANGLE : EMG_OPEN_ANGLE;
+
+  for (int i = 0; i < 5; i++) {
+    targetAngle[i] = angle;
+  }
+
+  emgOpenHold = !close;
+  emgLastCmdMs = millis();
+  emgCmdIssuedOnce = true;
+
+#if EMG_DEBUG
+  Serial.print(F("EMGDBG,EVENT,"));
+  Serial.println(close ? F("CLOSE") : F("OPEN"));
+#endif
+}
+
+void enterEMGFault() {
+  emgState = EMG_FAULT;
+  emgContracted = false;
+  emgPending = false;
+  emgOpenHold = false;  // restore original assist behaviour
+  emgRailCount = 0;
+  emgGoodCount = 0;
+  // Targets are HELD (no gesture is inferred).
+
+#if EMG_DEBUG
+  Serial.println(F("EMGDBG,EVENT,FAULT"));
+#endif
+}
+
+void startEMGCalibration() {
+  emgState = EMG_CALIBRATING;
+  emgCalPhase = CAL_SETTLE;
+  emgPhaseStartMs = millis();
+  emgCalSum = 0;
+  emgCalCount = 0;
+  emgCalMin = 1023;
+  emgCalMax = 0;
+  emgCalAbsSum = 0;
+  emgCalAbsMax = 0;
+  emgContracted = false;
+  emgPending = false;
+  emgRailCount = 0;
+  emgGoodCount = 0;
+
+#if EMG_DEBUG
+  Serial.println(F("EMGDBG,EVENT,CAL_START_KEEP_MUSCLE_RELAXED"));
+#endif
+}
+
+void initializeEMG() {
+  pinMode(EMG_PIN, INPUT);
+  emgLastSampleUs = micros();
+  emgLastDebugMs = millis();
+  startEMGCalibration();
+}
+
+// Called once per sample while calibrating.
+void calibrateEMG(int raw) {
+  unsigned long now = millis();
+  unsigned long elapsed = now - emgPhaseStartMs;
+
+  switch (emgCalPhase) {
+    case CAL_SETTLE:
+      if (elapsed >= EMG_CAL_SETTLE_MS) {
+        emgCalPhase = CAL_DC;
+        emgPhaseStartMs = now;
+        emgCalSum = 0;
+        emgCalCount = 0;
+        emgCalMin = 1023;
+        emgCalMax = 0;
+      }
+      break;
+
+    case CAL_DC:
+      emgCalSum += (unsigned long)raw;
+      emgCalCount++;
+      if (raw < emgCalMin) emgCalMin = raw;
+      if (raw > emgCalMax) emgCalMax = raw;
+
+      if (elapsed >= EMG_CAL_DC_MS) {
+        if (emgCalCount < EMG_CAL_MIN_SAMPLES ||
+            (emgCalMax - emgCalMin) > EMG_CAL_MAX_SPAN) {
+          enterEMGFault();
+          return;
+        }
+
+        emgDC = (float)emgCalSum / (float)emgCalCount;
+
+        if (emgDC < 10.0 || emgDC > 1013.0) {
+          enterEMGFault();
+          return;
+        }
+
+        emgCalPhase = CAL_NOISE;
+        emgPhaseStartMs = now;
+        emgCalCount = 0;
+        emgCalAbsSum = 0;
+        emgCalAbsMax = 0;
+      }
+      break;
+
+    case CAL_NOISE: {
+      float d = fabs((float)raw - emgDC);
+      emgCalAbsSum += d;
+      if (d > emgCalAbsMax) emgCalAbsMax = d;
+      emgCalCount++;
+
+      if (elapsed >= EMG_CAL_NOISE_MS) {
+        if (emgCalCount < EMG_CAL_MIN_SAMPLES ||
+            emgCalAbsMax > EMG_CAL_MAX_ABS) {
+          enterEMGFault();
+          return;
+        }
+
+        float rest = emgCalAbsSum / (float)emgCalCount;
+
+        emgOnThreshold =
+            rest * EMG_ON_MULT + EMG_ON_MARGIN;
+        emgOffThreshold =
+            rest * EMG_OFF_MULT + EMG_OFF_MARGIN;
+
+        emgEnv = rest;
+        emgContracted = false;
+        emgPending = false;
+        emgState = EMG_RUNNING;
+
+#if EMG_DEBUG
+        Serial.print(F("EMGDBG,EVENT,CAL_DONE,dc="));
+        Serial.print(emgDC, 1);
+        Serial.print(F(",rest="));
+        Serial.print(rest, 2);
+        Serial.print(F(",on="));
+        Serial.print(emgOnThreshold, 1);
+        Serial.print(F(",off="));
+        Serial.println(emgOffThreshold, 1);
+#endif
+      }
+      break;
+    }
+  }
+}
+
+// Envelope + hysteresis + confirmation + lockout.
+void processEMGSignal(int raw) {
+  unsigned long now = millis();
+  float rectified = fabs((float)raw - emgDC);
+
+  emgEnv += EMG_ENV_ALPHA * (rectified - emgEnv);
+
+  bool lockoutOver =
+      !emgCmdIssuedOnce ||
+      (now - emgLastCmdMs >= EMG_MIN_CMD_INTERVAL_MS);
+
+  if (!emgContracted) {
+    // Slow DC tracking only while clearly relaxed.
+    if (emgEnv < emgOffThreshold) {
+      emgDC += EMG_BASELINE_ALPHA * ((float)raw - emgDC);
+    }
+
+    if (emgEnv >= emgOnThreshold) {
+      if (!emgPending) {
+        emgPending = true;
+        emgPendingStartMs = now;
+      } else if (now - emgPendingStartMs >=
+                     EMG_CONFIRM_ON_MS &&
+                 lockoutOver) {
+        emgContracted = true;
+        emgPending = false;
+        applyEMGCommand(true);   // CLOSE
+      }
+    } else {
+      emgPending = false;
+    }
+  } else {
+    if (emgEnv <= emgOffThreshold) {
+      if (!emgPending) {
+        emgPending = true;
+        emgPendingStartMs = now;
+      } else if (now - emgPendingStartMs >=
+                     EMG_CONFIRM_OFF_MS &&
+                 lockoutOver) {
+        emgContracted = false;
+        emgPending = false;
+        applyEMGCommand(false);  // OPEN
+      }
+    } else {
+      emgPending = false;
+    }
+  }
+}
+
+// Non-blocking: samples at most once per call.
+void updateEMG() {
+  unsigned long nowUs = micros();
+
+  if (nowUs - emgLastSampleUs < EMG_SAMPLE_US) {
+#if EMG_DEBUG
+    // fall through to debug check below
+#else
+    return;
+#endif
+  } else {
+    emgLastSampleUs = nowUs;
+
+    analogRead(EMG_PIN);              // discard: mux settle
+    int raw = analogRead(EMG_PIN);
+    emgLastRaw = raw;
+
+    bool atRail =
+        (raw <= EMG_RAIL_LOW || raw >= EMG_RAIL_HIGH);
+
+    if (atRail) {
+      emgGoodCount = 0;
+      if (emgRailCount < 65535) emgRailCount++;
+      if (emgState != EMG_FAULT &&
+          emgRailCount >= EMG_RAIL_FAULT_SAMPLES) {
+        enterEMGFault();
+      }
+    } else {
+      emgRailCount = 0;
+      if (emgState == EMG_FAULT) {
+        if (emgGoodCount < 65535) emgGoodCount++;
+        if (emgGoodCount >= EMG_RECOVER_SAMPLES) {
+          startEMGCalibration();
+        }
+      }
+    }
+
+    if (emgState == EMG_CALIBRATING) {
+      calibrateEMG(raw);
+    } else if (emgState == EMG_RUNNING) {
+      processEMGSignal(raw);
+    }
+  }
+
+#if EMG_DEBUG
+  unsigned long nowMs = millis();
+  if (nowMs - emgLastDebugMs >= 50) {
+    emgLastDebugMs = nowMs;
+    Serial.print(F("EMGDBG,"));
+    Serial.print(nowMs);
+    Serial.print(',');
+    Serial.print(emgLastRaw);
+    Serial.print(',');
+    Serial.print(emgDC, 1);
+    Serial.print(',');
+    Serial.print(emgEnv, 1);
+    Serial.print(',');
+    Serial.print(emgOnThreshold, 1);
+    Serial.print(',');
+    Serial.print(emgOffThreshold, 1);
+    Serial.print(',');
+    Serial.print((int)emgState);
+    Serial.print(',');
+    Serial.println(emgContracted ? 1 : 0);
+  }
+#endif
+}
+
+// =====================================================
+// SERVO + FSR CONTROL
+// Existing thresholds and smoothing preserved.
+// ONLY CHANGE: FSR assist is skipped while the last
+// confirmed EMG command is OPEN. Force safety and all
+// smoothing/limits are unchanged.
+// =====================================================
+
+void updateServos() {
+  int rawFSR = analogRead(FSR_PIN);
+  float forceN = estimateForceN(rawFSR);
+
+  if (forceN >= MAX_SAFE_FORCE_N) {
+    forceSafetyActive = true;
+  } else if (
+      forceN < MAX_SAFE_FORCE_N * 0.85
+  ) {
+    forceSafetyActive = false;
+  }
+
+  for (int i = 0; i < 5; i++) {
+    float desiredPWM = angleToPWM(targetAngle[i], i);
+
+    if (rawFSR > FSR_THRESHOLD &&
+        !forceSafetyActive &&
+        !emgSuppressesAssist()) {
+      float assistFraction =
+          (float)(rawFSR - FSR_THRESHOLD) /
+          (float)(FSR_ADC_MAX - FSR_THRESHOLD);
+
+      assistFraction = constrain(
+          assistFraction, 0.0, 1.0
+      );
+
+      float assistPWM = SERVO_MIN[i] +
+          assistFraction *
+          (SERVO_MAX[i] - SERVO_MIN[i]);
+
+      if (assistPWM > desiredPWM) {
+        desiredPWM = assistPWM;
+      }
+    }
+
+    if (forceSafetyActive) {
+      desiredPWM = SERVO_MIN[i];
+    }
+
+    float smoothedPWM =
+        currentPWM[i] +
+        SMOOTHING * (desiredPWM - currentPWM[i]);
+
+    float difference = smoothedPWM - currentPWM[i];
+
+    if (difference > MAX_PWM_STEP) {
+      difference = MAX_PWM_STEP;
+    } else if (difference < -MAX_PWM_STEP) {
+      difference = -MAX_PWM_STEP;
+    }
+
+    currentPWM[i] += difference;
+    outputPWM[i] = currentPWM[i];
+
+    int safePWM = constrain(
+        (int)outputPWM[i],
+        SERVO_MIN[i],
+        SERVO_MAX[i]
+    );
+
+    pwm.setPWM(
+        SERVO_CHANNELS[i], 0, safePWM
+    );
+  }
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup() {
+  Serial.begin(115200);
+  monitorLink.begin(38400);
+  serialBuffer.reserve(100);
+
+  Wire.begin();
+  Wire.setClock(100000);
+
+  pinMode(FSR_PIN, INPUT);
+
+  pwm.begin();
+  pwm.setOscillatorFrequency(27000000);
+  pwm.setPWMFreq(50);
+
+  delay(300);
+
+  imuAvailable = initializeIMU();
+
+  for (int i = 0; i < 5; i++) {
+    pwm.setPWM(
+        SERVO_CHANNELS[i], 0, SERVO_MIN[i]
+    );
+  }
+
+  delay(500);
+
+  initializeEMG();  // NEW: starts non-blocking calibration
+
+  Serial.println(F("READY"));
+  sendServoTelemetry();
+}
+
+// =====================================================
+// MAIN LOOP
+// =====================================================
+
+void loop() {
+  receiveUSBCommands();
+
+  updateEMG();  // NEW: non-blocking, local only
+
+  unsigned long now = millis();
+
+  if (now - lastServoUpdate >= SERVO_UPDATE_MS) {
+    lastServoUpdate = now;
+    updateServos();
+  }
+
+  if (now - lastTelemetry >= TELEMETRY_MS) {
+    lastTelemetry = now;
+    sendServoTelemetry();
+  }
+
+  if (now - lastIMUTelemetry >= IMU_TELEMETRY_MS) {
+    lastIMUTelemetry = now;
+    sendIMUTelemetry();
+  }
+}

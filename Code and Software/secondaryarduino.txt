@@ -1,0 +1,543 @@
+#include <SoftwareSerial.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <stdlib.h>
+#include <string.h>
+
+// =====================================================
+// IBPAS SECONDARY ARDUINO UNO
+// Receives FSR, servo, and IMU telemetry from primary Uno
+// Displays information on 0.96-inch OLED
+// =====================================================
+
+// Communication with primary Arduino
+// Primary D11 TX -> Secondary D10 RX
+// Common GND between both Arduino boards
+SoftwareSerial dataLink(10, 11);  // RX, TX
+
+// Preserve the existing OLED wiring and constructor
+Adafruit_SSD1306 display(128, 64, 7, 13, 9, 8, 6);
+
+// =====================================================
+// SETTINGS
+// =====================================================
+
+const unsigned long BAUD_RATE = 38400;
+const unsigned long LINK_TIMEOUT_MS = 3000;
+const unsigned long REFRESH_MS = 250;
+
+// CHANGED: Each OLED page remains visible for 15 seconds
+const unsigned long PAGE_INTERVAL_MS = 15000;
+
+// =====================================================
+// SERIAL RECEIVE BUFFER
+// =====================================================
+
+char rxBuffer[128];
+byte rxLength = 0;
+
+// =====================================================
+// TIMING
+// =====================================================
+
+unsigned long lastACTTime = 0;
+unsigned long lastIMUTime = 0;
+unsigned long lastRefresh = 0;
+unsigned long lastPageChange = 0;
+
+// =====================================================
+// COMMUNICATION FLAGS
+// =====================================================
+
+bool gotACT = false;
+bool gotIMU = false;
+bool imuReady = false;
+
+// =====================================================
+// FSR AND SERVO DATA
+// =====================================================
+
+int fsrRaw = 0;
+float forceN = 0.0;
+bool safetyActive = false;
+
+int servoPWM[5] = {110, 110, 110, 110, 110};
+
+// =====================================================
+// IMU DATA
+// =====================================================
+
+unsigned long imuTimestamp = 0;
+
+float ax = 0.0;
+float ay = 0.0;
+float az = 0.0;
+
+float gx = 0.0;
+float gy = 0.0;
+float gz = 0.0;
+
+float pitch = 0.0;
+float roll = 0.0;
+
+// =====================================================
+// OLED PAGE
+// 0 = FSR + Servo
+// 1 = IMU
+// 2 = Communication Status
+// =====================================================
+
+byte page = 0;
+
+// =====================================================
+// DISPLAY STARTUP
+// =====================================================
+
+void showStartup() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println(F("IBPAS SECONDARY"));
+  display.println(F("----------------"));
+  display.println(F("OLED INITIALIZED"));
+  display.println(F("Waiting for data"));
+  display.println(F("Link: 38400 baud"));
+
+  display.display();
+  delay(1200);
+}
+
+// =====================================================
+// SAFE FLOAT PRINTING
+// =====================================================
+
+void printFloatValue(float value, byte decimals = 2) {
+  if (value > -100000.0 && value < 100000.0) {
+    display.print(value, decimals);
+  } else {
+    display.print(F("--"));
+  }
+}
+
+// =====================================================
+// PARSE ACT TELEMETRY
+//
+// Expected:
+// ACT,time,FSR_RAW,n,FORCE_EST,x,SAFETY,s,PWM,p0,p1,p2,p3,p4
+// =====================================================
+
+bool parseACT(char *line) {
+  char *tokens[16];
+  byte count = 0;
+
+  char *token = strtok(line, ",");
+
+  while (token != NULL && count < 16) {
+    tokens[count++] = token;
+    token = strtok(NULL, ",");
+  }
+
+  // ACT record must contain exactly 14 fields
+  if (count != 14) {
+    return false;
+  }
+
+  if (strcmp(tokens[0], "ACT") != 0) {
+    return false;
+  }
+
+  if (strcmp(tokens[2], "FSR_RAW") != 0) {
+    return false;
+  }
+
+  if (strcmp(tokens[4], "FORCE_EST") != 0) {
+    return false;
+  }
+
+  if (strcmp(tokens[6], "SAFETY") != 0) {
+    return false;
+  }
+
+  if (strcmp(tokens[8], "PWM") != 0) {
+    return false;
+  }
+
+  long timestamp = atol(tokens[1]);
+  int newFSRRaw = atoi(tokens[3]);
+  float newForce = atof(tokens[5]);
+  int newSafety = atoi(tokens[7]);
+
+  if (timestamp < 0 ||
+      newFSRRaw < 0 || newFSRRaw > 1023 ||
+      newForce < 0.0 || newForce > 100.0 ||
+      (newSafety != 0 && newSafety != 1)) {
+    return false;
+  }
+
+  int newPWM[5];
+
+  for (byte i = 0; i < 5; i++) {
+    newPWM[i] = atoi(tokens[9 + i]);
+
+    if (newPWM[i] < 0 || newPWM[i] > 4095) {
+      return false;
+    }
+  }
+
+  // Update values only after validating the record
+  fsrRaw = newFSRRaw;
+  forceN = newForce;
+  safetyActive = (newSafety == 1);
+
+  for (byte i = 0; i < 5; i++) {
+    servoPWM[i] = newPWM[i];
+  }
+
+  lastACTTime = millis();
+  gotACT = true;
+
+  return true;
+}
+
+// =====================================================
+// PARSE IMU TELEMETRY
+//
+// Expected:
+// IMU,time,ax,ay,az,gx,gy,gz,pitch,roll
+// =====================================================
+
+bool parseIMU(char *line) {
+  char *tokens[12];
+  byte count = 0;
+
+  char *token = strtok(line, ",");
+
+  while (token != NULL && count < 12) {
+    tokens[count++] = token;
+    token = strtok(NULL, ",");
+  }
+
+  if (count != 10) {
+    return false;
+  }
+
+  if (strcmp(tokens[0], "IMU") != 0) {
+    return false;
+  }
+
+  unsigned long newTimestamp = atol(tokens[1]);
+
+  float newAX = atof(tokens[2]);
+  float newAY = atof(tokens[3]);
+  float newAZ = atof(tokens[4]);
+
+  float newGX = atof(tokens[5]);
+  float newGY = atof(tokens[6]);
+  float newGZ = atof(tokens[7]);
+
+  float newPitch = atof(tokens[8]);
+  float newRoll = atof(tokens[9]);
+
+  // Reject obviously invalid or corrupted values
+  if (newAX < -200.0 || newAX > 200.0 ||
+      newAY < -200.0 || newAY > 200.0 ||
+      newAZ < -200.0 || newAZ > 200.0 ||
+      newGX < -2000.0 || newGX > 2000.0 ||
+      newGY < -2000.0 || newGY > 2000.0 ||
+      newGZ < -2000.0 || newGZ > 2000.0 ||
+      newPitch < -360.0 || newPitch > 360.0 ||
+      newRoll < -360.0 || newRoll > 360.0) {
+    return false;
+  }
+
+  imuTimestamp = newTimestamp;
+
+  ax = newAX;
+  ay = newAY;
+  az = newAZ;
+
+  gx = newGX;
+  gy = newGY;
+  gz = newGZ;
+
+  pitch = newPitch;
+  roll = newRoll;
+
+  lastIMUTime = millis();
+  gotIMU = true;
+
+  return true;
+}
+
+// =====================================================
+// PROCESS RECEIVED LINE
+// =====================================================
+
+void processLine(char *line) {
+  if (strcmp(line, "IMU,READY") == 0) {
+    imuReady = true;
+    return;
+  }
+
+  if (strcmp(line, "IMU,ERROR") == 0) {
+    imuReady = false;
+    return;
+  }
+
+  if (strncmp(line, "ACT,", 4) == 0) {
+    parseACT(line);
+    return;
+  }
+
+  if (strncmp(line, "IMU,", 4) == 0) {
+    parseIMU(line);
+    return;
+  }
+}
+
+// =====================================================
+// RECEIVE SERIAL DATA
+// =====================================================
+
+void receiveData() {
+  while (dataLink.available() > 0) {
+    char c = dataLink.read();
+
+    if (c == '\r') {
+      continue;
+    }
+
+    if (c == '\n') {
+      rxBuffer[rxLength] = '\0';
+
+      if (rxLength > 0) {
+        processLine(rxBuffer);
+      }
+
+      rxLength = 0;
+    } else {
+      if (rxLength < sizeof(rxBuffer) - 1) {
+        rxBuffer[rxLength++] = c;
+      } else {
+        // Discard an overlong/corrupted line
+        rxLength = 0;
+      }
+    }
+  }
+}
+
+// =====================================================
+// PAGE 1: FSR + SERVO MONITOR
+// =====================================================
+
+void drawFSRPage() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println(F("IBPAS - FSR MONITOR"));
+  display.println(F("--------------------"));
+
+  display.print(F("FSR Raw: "));
+  display.println(fsrRaw);
+
+  display.print(F("Force: "));
+  printFloatValue(forceN, 2);
+  display.println(F(" N"));
+
+  display.print(F("Safety: "));
+  display.println(
+    safetyActive ? F("ACTIVE") : F("NORMAL")
+  );
+
+  display.println(F("--------------------"));
+
+  display.print(F("Thumb: "));
+  display.println(servoPWM[0]);
+
+  display.print(F("Index: "));
+  display.println(servoPWM[1]);
+
+  display.print(F("Middle: "));
+  display.println(servoPWM[2]);
+
+  display.print(F("Ring: "));
+  display.println(servoPWM[3]);
+
+  display.print(F("Pinky: "));
+  display.println(servoPWM[4]);
+
+  display.display();
+}
+
+// =====================================================
+// PAGE 2: IMU MONITOR
+// =====================================================
+
+void drawIMUPage() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println(F("IBPAS - IMU MONITOR"));
+  display.println(F("--------------------"));
+
+  if (!imuReady) {
+    display.println(F("IMU: NOT READY"));
+    display.println(F("Check primary"));
+    display.println(F("Arduino output"));
+  } else if (!gotIMU ||
+             millis() - lastIMUTime > LINK_TIMEOUT_MS) {
+    display.println(F("IMU: NO FRESH DATA"));
+    display.println(F("Check serial link"));
+  } else {
+    display.print(F("AX: "));
+    printFloatValue(ax, 2);
+    display.println(F(" m/s2"));
+
+    display.print(F("AY: "));
+    printFloatValue(ay, 2);
+    display.println(F(" m/s2"));
+
+    display.print(F("AZ: "));
+    printFloatValue(az, 2);
+    display.println(F(" m/s2"));
+
+    display.print(F("GX: "));
+    printFloatValue(gx, 1);
+    display.println(F(" d/s"));
+
+    display.print(F("GY: "));
+    printFloatValue(gy, 1);
+    display.println(F(" d/s"));
+
+    display.print(F("GZ: "));
+    printFloatValue(gz, 1);
+    display.println(F(" d/s"));
+
+    display.print(F("Pitch: "));
+    printFloatValue(pitch, 1);
+    display.println(F(" deg"));
+
+    display.print(F("Roll: "));
+    printFloatValue(roll, 1);
+    display.println(F(" deg"));
+  }
+
+  display.display();
+}
+
+// =====================================================
+// PAGE 3: COMMUNICATION STATUS
+// =====================================================
+
+void drawStatusPage() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+
+  display.setCursor(0, 0);
+  display.println(F("IBPAS - LINK STATUS"));
+  display.println(F("--------------------"));
+
+  display.print(F("ACT data: "));
+  if (gotACT && millis() - lastACTTime <= LINK_TIMEOUT_MS) {
+    display.println(F("CONNECTED"));
+  } else {
+    display.println(F("TIMEOUT"));
+  }
+
+  display.print(F("IMU data: "));
+  if (gotIMU && millis() - lastIMUTime <= LINK_TIMEOUT_MS) {
+    display.println(F("CONNECTED"));
+  } else {
+    display.println(F("TIMEOUT"));
+  }
+
+  display.print(F("IMU init: "));
+  display.println(imuReady ? F("READY") : F("UNKNOWN"));
+
+  display.println(F("--------------------"));
+
+  display.print(F("FSR: "));
+  display.print(fsrRaw);
+  display.print(F(" / 1023"));
+
+  display.setCursor(0, 56);
+  display.print(F("Page changes: 15 sec"));
+
+  display.display();
+}
+
+// =====================================================
+// UPDATE OLED PAGE
+// =====================================================
+
+void updateDisplay() {
+  switch (page) {
+    case 0:
+      drawFSRPage();
+      break;
+
+    case 1:
+      drawIMUPage();
+      break;
+
+    case 2:
+      drawStatusPage();
+      break;
+
+    default:
+      page = 0;
+      drawFSRPage();
+      break;
+  }
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup() {
+  dataLink.begin(BAUD_RATE);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC)) {
+    // Stop if OLED initialization fails
+    while (true) {
+      delay(100);
+    }
+  }
+
+  showStartup();
+
+  page = 0;
+  lastPageChange = millis();
+  lastRefresh = 0;
+}
+
+// =====================================================
+// MAIN LOOP
+// =====================================================
+
+void loop() {
+  receiveData();
+
+  unsigned long now = millis();
+
+  // Keep each page visible for 15 seconds
+  if (now - lastPageChange >= PAGE_INTERVAL_MS) {
+    page = (page + 1) % 3;
+    lastPageChange = now;
+  }
+
+  // Refresh the current page without changing pages
+  if (now - lastRefresh >= REFRESH_MS) {
+    lastRefresh = now;
+    updateDisplay();
+  }
+}
